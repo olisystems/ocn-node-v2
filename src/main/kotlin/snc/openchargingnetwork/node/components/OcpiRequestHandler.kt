@@ -381,11 +381,11 @@ class OcpiRequestHandler<T : Any>(
 
     private fun enqueueIntegrationCopies() {
         // A copy must never change the answer of the main request, so nothing may escape here.
-        try {
+        val stored = try {
             val copies = integrationCopies.flatMap { it() }
             integrationCopies.clear()
             if (copies.isEmpty()) return
-            copies.forEach { integrationCopyOutboxService.enqueue(it, verificationStatus?.name) }
+            copies.map { integrationCopyOutboxService.enqueue(it, verificationStatus?.name) }
         } catch (e: Exception) {
             logger.error(
                 "INTEGRATION_COPY_ENQUEUE_FAILED — integration copy of {} {} was not stored and will not be sent | error: {}",
@@ -393,11 +393,12 @@ class OcpiRequestHandler<T : Any>(
             )
             return
         }
-        // First attempt right away, off the request thread. The scheduled worker picks up
-        // whatever this does not get to.
+        // First attempt right away, off the request thread, and of these copies only: retries
+        // of other copies belong to the scheduled worker, or every request to the node would
+        // spend a thread on a party that is unreachable.
         coroutineScope.launch {
             try {
-                integrationCopyOutboxService.dispatchDue()
+                integrationCopyOutboxService.dispatch(stored)
             } catch (e: Exception) {
                 logger.error("[IntegrationCopyOutbox] Dispatch after enqueue failed: {}", e::class.simpleName)
             }

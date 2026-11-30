@@ -105,9 +105,9 @@ class NodeBootstrap(
         fun runIntegrationCopyOutboxCleanup() {
             if (integrationsProperties.outbox.workerEnabled) {
                 try {
-                    val deleted = integrationCopyOutboxService.purgeDelivered()
+                    val deleted = integrationCopyOutboxService.purgeExpired()
                     if (deleted > 0) {
-                        logger.info("Deleted {} delivered integration copies from the outbox", deleted)
+                        logger.info("Deleted {} integration copies past their retention from the outbox", deleted)
                     }
                 } catch (e: Exception) {
                     logger.error("Error during integration copy outbox cleanup: ${e.message}", e)

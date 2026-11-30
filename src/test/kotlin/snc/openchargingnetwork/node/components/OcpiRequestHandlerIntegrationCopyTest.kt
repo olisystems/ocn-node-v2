@@ -106,9 +106,10 @@ class OcpiRequestHandlerIntegrationCopyTest {
     }
 
     @Test
-    fun `an accepted main forward stores the copy and starts a first attempt`() {
+    fun `an accepted main forward stores the copy and starts a first attempt of that copy only`() {
         val handler = handler()
         mainForwardAnswers(1000)
+        whenever(outbox.enqueue(any(), anyOrNull())).thenReturn(7L)
 
         handler.forwardIntegrationsAsync(ModuleID.SESSIONS)
         verify(outbox, never()).enqueue(any(), anyOrNull())
@@ -119,7 +120,8 @@ class OcpiRequestHandlerIntegrationCopyTest {
         val order = inOrder(httpClient, outbox)
         order.verify(httpClient).makeOcpiRequest<Unit>(any<String>(), any<OcnHeaders>(), any<OcpiRequestVariables>())
         order.verify(outbox).enqueue(copy.capture(), eq("NOT_PRESENTED"))
-        order.verify(outbox).dispatchDue()
+        order.verify(outbox).dispatch(listOf(7L))
+        verify(outbox, never()).dispatchDue()
         assertThat(copy.firstValue.headers.receiver).isEqualTo(BasicRole("OLI", "DE"))
         assertThat(copy.firstValue.body).isEqualTo(request.body)
     }
@@ -132,7 +134,7 @@ class OcpiRequestHandlerIntegrationCopyTest {
         handler.forwardIntegrationsAsync(ModuleID.SESSIONS).forwardDefault()
 
         verify(outbox, never()).enqueue(any(), anyOrNull())
-        verify(outbox, never()).dispatchDue()
+        verify(outbox, never()).dispatch(any())
     }
 
     @Test
@@ -167,6 +169,6 @@ class OcpiRequestHandlerIntegrationCopyTest {
         val responseHandler = handler.forwardIntegrationsAsync(ModuleID.SESSIONS).forwardDefault()
 
         assertThat(responseHandler).isNotNull()
-        verify(outbox, never()).dispatchDue()
+        verify(outbox, never()).dispatch(any())
     }
 }

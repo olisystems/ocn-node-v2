@@ -14,7 +14,10 @@ import java.time.Instant
 enum class IntegrationCopyStatus {
     PENDING,
     DELIVERED,
-    /** Attempts used up. Stays in the table until an operator requeues or removes it. */
+    /**
+     * Attempts used up. An operator can requeue it (see IntegrationCopyOutboxService.requeueParked)
+     * until the cleanup deletes it.
+     */
     PARKED
 }
 
@@ -22,12 +25,20 @@ enum class IntegrationCopyStatus {
  * One integration copy waiting to be sent (see IntegrationCopyOutboxService).
  *
  * [payload] is the request to resend and can hold personal data, so it must never be logged. It
- * is stored without the sender's Authorization token and is cleared once the copy is delivered.
+ * is stored without the sender's Authorization token, is cleared once the copy is delivered, and
+ * goes with the row when the cleanup deletes a parked copy.
  */
 @Entity
 @Table(
         name = "integration_copy_outbox",
-        indexes = [Index(name = "idx_integration_copy_outbox_due", columnList = "status, nextAttemptAt")]
+        indexes =
+                [
+                        Index(name = "idx_integration_copy_outbox_due", columnList = "status, nextAttemptAt"),
+                        // For the lookups of other writes to the same object, made on every claim.
+                        Index(
+                                name = "idx_integration_copy_outbox_object",
+                                columnList = "targetCountry, targetParty, module, objectKey, status"
+                        )]
 )
 class IntegrationCopyOutboxEntity(
         val targetCountry: String,

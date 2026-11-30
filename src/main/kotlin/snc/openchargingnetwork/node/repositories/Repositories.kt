@@ -129,33 +129,44 @@ interface Ocpi211AdapterConfigRepository : CrudRepository<Ocpi211AdapterConfigEn
     fun deleteByPlatformId(platformId: Long)
 }
 
-private const val PENDING = "snc.openchargingnetwork.node.models.entities.IntegrationCopyStatus.PENDING"
-private const val DELIVERED = "snc.openchargingnetwork.node.models.entities.IntegrationCopyStatus.DELIVERED"
+private const val STATUS = "snc.openchargingnetwork.node.models.entities.IntegrationCopyStatus"
+private const val PENDING = "$STATUS.PENDING"
+private const val DELIVERED = "$STATUS.DELIVERED"
+private const val PARKED = "$STATUS.PARKED"
 
-interface IntegrationCopyOutboxRepository : JpaRepository<IntegrationCopyOutboxEntity, Long> {
+private const val SAME_OBJECT =
+        """p.targetCountry = o.targetCountry
+                    and p.targetParty = o.targetParty
+                    and p.module = o.module
+                    and p.objectKey = o.objectKey"""
 
-    /**
-     * Rows that may be sent now, oldest first. A row waits while an older row for the same
-     * target, module and object is still pending, which keeps writes to one object in order.
-     */
-    @Query(
-            """
-            select o.id from IntegrationCopyOutboxEntity o
-            where o.status = $PENDING
+/**
+ * A row may be sent when it is due and free, no older write to the same target, module and object
+ * is still pending, and no newer one is being sent. The newer one can only be on its way when the
+ * older row was parked and then requeued: its outcome decides whether the older row is still
+ * worth sending.
+ */
+private const val SENDABLE =
+        """o.status = $PENDING
               and o.nextAttemptAt <= :now
               and (o.lockedUntil is null or o.lockedUntil < :now)
               and not exists (
                   select 1 from IntegrationCopyOutboxEntity p
                   where p.status = $PENDING
                     and p.id < o.id
-                    and p.targetCountry = o.targetCountry
-                    and p.targetParty = o.targetParty
-                    and p.module = o.module
-                    and p.objectKey = o.objectKey
+                    and $SAME_OBJECT
               )
-            order by o.id
-            """
-    )
+              and not exists (
+                  select 1 from IntegrationCopyOutboxEntity p
+                  where p.lockedUntil >= :now
+                    and p.id > o.id
+                    and $SAME_OBJECT
+              )"""
+
+interface IntegrationCopyOutboxRepository : JpaRepository<IntegrationCopyOutboxEntity, Long> {
+
+    /** Rows that may be sent now, oldest first, which keeps writes to one object in order. */
+    @Query("select o.id from IntegrationCopyOutboxEntity o where $SENDABLE order by o.id")
     fun findDueIds(@Param("now") now: Instant, pageable: Pageable): List<Long>
 
     /**
@@ -171,18 +182,7 @@ interface IntegrationCopyOutboxRepository : JpaRepository<IntegrationCopyOutboxE
             update IntegrationCopyOutboxEntity o
             set o.lockedUntil = :lockedUntil, o.attempts = o.attempts + 1
             where o.id = :id
-              and o.status = $PENDING
-              and o.nextAttemptAt <= :now
-              and (o.lockedUntil is null or o.lockedUntil < :now)
-              and not exists (
-                  select 1 from IntegrationCopyOutboxEntity p
-                  where p.status = $PENDING
-                    and p.id < o.id
-                    and p.targetCountry = o.targetCountry
-                    and p.targetParty = o.targetParty
-                    and p.module = o.module
-                    and p.objectKey = o.objectKey
-              )
+              and $SENDABLE
             """
     )
     fun claim(
@@ -194,6 +194,18 @@ interface IntegrationCopyOutboxRepository : JpaRepository<IntegrationCopyOutboxE
     /** 1 while the row is still held under [lease], 0 once another replica has taken it over. */
     @Query("select count(o) from IntegrationCopyOutboxEntity o where o.id = :id and o.lockedUntil = :lease")
     fun countHeldUnder(@Param("id") id: Long, @Param("lease") lease: Instant): Long
+
+    /** Newer writes to the same target, module and object that the party already accepted. */
+    @Query(
+            """
+            select count(p) from IntegrationCopyOutboxEntity o, IntegrationCopyOutboxEntity p
+            where o.id = :id
+              and p.status = $DELIVERED
+              and p.id > o.id
+              and $SAME_OBJECT
+            """
+    )
+    fun countNewerDelivered(@Param("id") id: Long): Long
 
     /**
      * Stores the result of a send and gives the row back. Returns 0 when the row is no longer
@@ -221,8 +233,53 @@ interface IntegrationCopyOutboxRepository : JpaRepository<IntegrationCopyOutboxE
             @Param("lastError") lastError: String?
     ): Int
 
+    /** Removes a row this replica holds under [lease]. Returns 0 when another replica took it over. */
+    @Transactional
+    @Modifying(clearAutomatically = true)
+    @Query("delete from IntegrationCopyOutboxEntity o where o.id = :id and o.lockedUntil = :lease")
+    fun deleteHeld(@Param("id") id: Long, @Param("lease") lease: Instant): Int
+
+    /** Gives every parked row a full new set of attempts. */
+    @Transactional
+    @Modifying(clearAutomatically = true)
+    @Query(
+            """
+            update IntegrationCopyOutboxEntity o
+            set o.status = $PENDING, o.attempts = 0, o.nextAttemptAt = :now
+            where o.status = $PARKED
+            """
+    )
+    fun requeueParked(@Param("now") now: Instant): Int
+
+    /**
+     * A delivered row stays while an older write to the same object can still be sent: it is what
+     * tells that this older write is superseded.
+     */
     @Transactional
     @Modifying
-    @Query("delete from IntegrationCopyOutboxEntity o where o.status = $DELIVERED and o.deliveredAt < :cutoff")
+    @Query(
+            """
+            delete from IntegrationCopyOutboxEntity o
+            where o.status = $DELIVERED
+              and o.deliveredAt < :cutoff
+              and not exists (
+                  select 1 from IntegrationCopyOutboxEntity p
+                  where p.payload is not null
+                    and p.id < o.id
+                    and $SAME_OBJECT
+              )
+            """
+    )
     fun deleteDeliveredBefore(@Param("cutoff") cutoff: Instant): Int
+
+    @Transactional
+    @Modifying
+    @Query(
+            """
+            delete from IntegrationCopyOutboxEntity o
+            where o.status = $PARKED
+              and o.createdAt < :cutoff
+            """
+    )
+    fun deleteUndeliveredBefore(@Param("cutoff") cutoff: Instant): Int
 }
