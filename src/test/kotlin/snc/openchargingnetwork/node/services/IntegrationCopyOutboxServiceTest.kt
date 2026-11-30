@@ -465,7 +465,14 @@ class IntegrationCopyOutboxServiceTest(
             object : IntegrationCopyOutboxRepository by outboxRepo {
                 override fun claim(id: Long, now: Instant, lockedUntil: Instant): Int {
                     val claimed = outboxRepo.claim(id, now, lockedUntil)
-                    val requeue = pool.submit<Int> { service.requeueParked() }
+                    val requeueStarted = CountDownLatch(1)
+                    val requeue =
+                        pool.submit<Int> {
+                            requeueStarted.countDown()
+                            service.requeueParked()
+                        }
+                    // Without this a slow start of the task would look like a requeue that waits.
+                    assertThat(requeueStarted.await(5, TimeUnit.SECONDS)).isTrue()
                     requeuedDuringClaim =
                         try {
                             requeue.get(300, TimeUnit.MILLISECONDS)
