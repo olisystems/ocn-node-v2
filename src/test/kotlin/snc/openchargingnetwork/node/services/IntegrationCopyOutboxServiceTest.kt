@@ -14,6 +14,8 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -28,6 +30,7 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.http.HttpMethod
 import org.springframework.test.context.ActiveProfiles
+import org.springframework.transaction.support.TransactionTemplate
 import snc.openchargingnetwork.node.Application
 import snc.openchargingnetwork.node.components.HttpClientComponent
 import snc.openchargingnetwork.node.config.IntegrationsProperties
@@ -46,14 +49,17 @@ import snc.openchargingnetwork.node.repositories.IntegrationCopyOutboxRepository
 /** The outbox against a real database; only the routing lookup and the HTTP call are replaced. */
 @SpringBootTest(classes = [Application::class])
 @ActiveProfiles("test")
-class IntegrationCopyOutboxServiceTest(@Autowired private val outboxRepo: IntegrationCopyOutboxRepository) {
+class IntegrationCopyOutboxServiceTest(
+    @Autowired private val outboxRepo: IntegrationCopyOutboxRepository,
+    @Autowired private val transactions: TransactionTemplate
+) {
 
     private val target = BasicRole("OLI", "DE")
     private val clock = MutableClock(Instant.parse("2026-01-01T00:00:00Z"))
     private val http = ScriptedHttpClient()
     private val routingService = Mockito.mock(RoutingService::class.java)
     private val properties = IntegrationsProperties().apply { outbox.maxAttempts = 3 }
-    private val service = IntegrationCopyOutboxService(outboxRepo, routingService, http, properties, clock)
+    private val service = serviceWith(properties)
 
     private val serviceLogger = LoggerFactory.getLogger(IntegrationCopyOutboxService::class.java) as Logger
     private val logAppender = ListAppender<ILoggingEvent>().apply { start() }
@@ -240,19 +246,55 @@ class IntegrationCopyOutboxServiceTest(@Autowired private val outboxRepo: Integr
     @Test
     fun `the default settings keep retrying for about a day`() {
         val defaults = IntegrationsProperties().outbox
-        val defaultService = IntegrationCopyOutboxService(outboxRepo, routingService, http, IntegrationsProperties(), clock)
+        val defaultService = serviceWith(IntegrationsProperties())
         val id = defaultService.enqueue(sessionCopy(HttpMethod.POST, null, "cdr-1"), null)
         val storedAt = clock.now
         http.script(*Array(defaults.maxAttempts) { Outcome.Unreachable })
 
-        var parkedAt: Instant? = null
-        while (parkedAt == null) {
+        for (attempt in 1 until defaults.maxAttempts) {
             defaultService.dispatchDue()
             val row = outboxRepo.findById(id).get()
-            if (row.status == IntegrationCopyStatus.PARKED) parkedAt = clock.now else clock.now = row.nextAttemptAt
+            assertThat(row.status).isEqualTo(IntegrationCopyStatus.PENDING)
+            assertThat(row.attempts).isEqualTo(attempt)
+            assertThat(row.nextAttemptAt).isAfter(clock.now)
+            clock.now = row.nextAttemptAt
         }
+        defaultService.dispatchDue()
 
-        assertThat(Duration.between(storedAt, parkedAt)).isBetween(Duration.ofHours(24), Duration.ofHours(25))
+        val row = outboxRepo.findById(id).get()
+        assertThat(row.status).isEqualTo(IntegrationCopyStatus.PARKED)
+        assertThat(row.attempts).isEqualTo(defaults.maxAttempts)
+        assertThat(Duration.between(storedAt, clock.now)).isBetween(Duration.ofHours(24), Duration.ofHours(25))
+    }
+
+    @Test
+    fun `a copy whose last allowed attempt never reported back is parked, not sent again`() {
+        val put = service.enqueue(sessionCopy(HttpMethod.PUT, "/DE/ABC/s1", "s1-put"), null)
+        service.enqueue(sessionCopy(HttpMethod.PATCH, "/DE/ABC/s1", "s1-patch"), null)
+        http.script(*Array(properties.outbox.maxAttempts - 1) { Outcome.Unreachable })
+        repeat(properties.outbox.maxAttempts - 1) {
+            service.dispatchDue()
+            clock.advance(properties.outbox.backoffMaxMillis)
+        }
+        assertThat(outboxRepo.claim(put, clock.now, clock.now.plusMillis(properties.outbox.leaseMillis)))
+            .describedAs("the last allowed attempt, by a replica that dies before it stores the result")
+            .isEqualTo(1)
+        http.reset()
+
+        service.dispatchDue()
+        assertThat(http.sent).describedAs("left alone while the lease runs").isEmpty()
+
+        clock.advance(properties.outbox.leaseMillis + 1)
+        service.dispatchDue()
+
+        assertThat(outboxRepo.findById(put).get().status).isEqualTo(IntegrationCopyStatus.PARKED)
+        assertThat(outboxRepo.findById(put).get().lockedUntil).isNull()
+        assertThat(http.sent.map { it.marker })
+            .describedAs("the parked copy is not sent again and no longer holds back the later write")
+            .containsExactly("s1-patch")
+        val parkedLog = logAppender.list.single { it.formattedMessage.contains("INTEGRATION_COPY_PARKED") }
+        assertThat(parkedLog.level).isEqualTo(Level.ERROR)
+        assertThat(parkedLog.formattedMessage).contains("outbox id: $put", "never reported its result")
     }
 
     @Test
@@ -277,6 +319,52 @@ class IntegrationCopyOutboxServiceTest(@Autowired private val outboxRepo: Integr
         clock.advance(properties.outbox.backoffInitialMillis)
         service.dispatchDue()
         assertThat(outboxRepo.findById(id).get().status).isEqualTo(IntegrationCopyStatus.DELIVERED)
+    }
+
+    @Test
+    fun `a parked copy past its retention is not requeued`() {
+        val retention = Duration.ofHours(properties.outbox.parkedRetentionHours)
+        val expired =
+            outboxRepo.save(row(IntegrationCopyStatus.PARKED, createdAt = clock.now.minus(retention).minusSeconds(1), payload = "{}"))
+        val kept = outboxRepo.save(row(IntegrationCopyStatus.PARKED, createdAt = clock.now.minus(retention), payload = "{}"))
+
+        assertThat(service.requeueParked()).isEqualTo(1)
+
+        assertThat(outboxRepo.findById(expired.id!!).get().status).isEqualTo(IntegrationCopyStatus.PARKED)
+        assertThat(outboxRepo.findById(kept.id!!).get().status).isEqualTo(IntegrationCopyStatus.PENDING)
+        assertThat(service.purgeExpired()).describedAs("the cleanup still deletes the one left parked").isEqualTo(1)
+        assertThat(outboxRepo.findAll().map { it.id }).containsExactly(kept.id)
+    }
+
+    @Test
+    fun `a write that was never requeued is sent although a newer write to the same object was delivered`() {
+        val put = service.enqueue(sessionCopy(HttpMethod.PUT, "/DE/ABC/s1", "late-put"), null)
+        outboxRepo.save(row(IntegrationCopyStatus.DELIVERED, deliveredAt = clock.now, createdAt = clock.now))
+
+        service.dispatchDue()
+
+        assertThat(http.sent.map { it.marker })
+            .describedAs("stored at the same time as the newer write, so nothing overtook it")
+            .containsExactly("late-put")
+        assertThat(outboxRepo.findById(put).get().status).isEqualTo(IntegrationCopyStatus.DELIVERED)
+    }
+
+    @Test
+    fun `a page of requeued writes that are all dropped does not end the run`() {
+        val smallPages = serviceWith(IntegrationsProperties().apply { outbox.batchSize = 2 })
+        val sessions = listOf("DE/ABC/s1", "DE/ABC/s2")
+        val stale = sessions.map {
+            outboxRepo.save(row(IntegrationCopyStatus.PENDING, createdAt = clock.now, objectKey = it, payload = "{}", requeuedAt = clock.now))
+        }
+        sessions.forEach {
+            outboxRepo.save(row(IntegrationCopyStatus.DELIVERED, deliveredAt = clock.now, createdAt = clock.now, objectKey = it))
+        }
+        smallPages.enqueue(sessionCopy(HttpMethod.POST, null, "cdr-1"), null)
+
+        smallPages.dispatchDue()
+
+        assertThat(outboxRepo.findAllById(stale.map { it.id!! })).isEmpty()
+        assertThat(http.sent.map { it.marker }).containsExactly("cdr-1")
     }
 
     @Test
@@ -322,6 +410,85 @@ class IntegrationCopyOutboxServiceTest(@Autowired private val outboxRepo: Integr
         assertThat(http.sent.map { it.marker })
             .describedAs("the newer write failed, so the older one goes first again")
             .containsExactly("older-put", "newer-patch")
+    }
+
+    @Test
+    fun `a requeued write waits for a newer write whose lease ran out without a result`() {
+        val put = service.enqueue(sessionCopy(HttpMethod.PUT, "/DE/ABC/s1", "older-put"), null)
+        http.script(*Array(properties.outbox.maxAttempts) { Outcome.Unreachable })
+        park()
+        val patch = service.enqueue(sessionCopy(HttpMethod.PATCH, "/DE/ABC/s1", "newer-patch"), null)
+        assertThat(outboxRepo.claim(patch, clock.now, clock.now.plusMillis(properties.outbox.leaseMillis))).isEqualTo(1)
+        http.reset()
+        service.requeueParked()
+        clock.advance(properties.outbox.leaseMillis + 1)
+
+        service.dispatchDue()
+
+        assertThat(http.sent.map { it.marker })
+            .describedAs("the newer write may have reached the party, so it is settled first and the older one dropped")
+            .containsExactly("newer-patch")
+        assertThat(outboxRepo.findById(patch).get().status).isEqualTo(IntegrationCopyStatus.DELIVERED)
+        assertThat(outboxRepo.findById(put)).isEmpty()
+    }
+
+    @Test
+    fun `a requeued write goes first again once the newer write with a run out lease has failed`() {
+        service.enqueue(sessionCopy(HttpMethod.PUT, "/DE/ABC/s1", "older-put"), null)
+        http.script(*Array(properties.outbox.maxAttempts) { Outcome.Unreachable })
+        park()
+        val patch = service.enqueue(sessionCopy(HttpMethod.PATCH, "/DE/ABC/s1", "newer-patch"), null)
+        assertThat(outboxRepo.claim(patch, clock.now, clock.now.plusMillis(properties.outbox.leaseMillis))).isEqualTo(1)
+        http.reset()
+        service.requeueParked()
+        clock.advance(properties.outbox.leaseMillis + 1)
+        http.script(Outcome.Unreachable)
+
+        service.dispatchDue()
+        clock.advance(properties.outbox.backoffMaxMillis)
+        service.dispatchDue()
+
+        assertThat(http.sent.map { it.marker }).containsExactly("newer-patch", "older-put", "newer-patch")
+        assertThat(outboxRepo.findAll().map { it.status }).containsOnly(IntegrationCopyStatus.DELIVERED)
+    }
+
+    @Test
+    fun `a requeue waits for a claim of a newer write to the same object that is under way`() {
+        val put = service.enqueue(sessionCopy(HttpMethod.PUT, "/DE/ABC/s1", "older-put"), null)
+        http.script(*Array(properties.outbox.maxAttempts) { Outcome.Unreachable })
+        park()
+        val patch = service.enqueue(sessionCopy(HttpMethod.PATCH, "/DE/ABC/s1", "newer-patch"), null)
+        http.reset()
+        val pool = Executors.newSingleThreadExecutor()
+        var requeuedDuringClaim = true
+        val claimThenRequeue =
+            object : IntegrationCopyOutboxRepository by outboxRepo {
+                override fun claim(id: Long, now: Instant, lockedUntil: Instant): Int {
+                    val claimed = outboxRepo.claim(id, now, lockedUntil)
+                    val requeue = pool.submit<Int> { service.requeueParked() }
+                    requeuedDuringClaim =
+                        try {
+                            requeue.get(300, TimeUnit.MILLISECONDS)
+                            true
+                        } catch (e: TimeoutException) {
+                            false
+                        }
+                    return claimed
+                }
+            }
+        val claiming = IntegrationCopyOutboxService(claimThenRequeue, routingService, http, properties, clock, transactions)
+
+        claiming.dispatch(listOf(patch))
+        pool.shutdown()
+        assertThat(pool.awaitTermination(5, TimeUnit.SECONDS)).isTrue()
+
+        assertThat(requeuedDuringClaim)
+            .describedAs("a requeue that commits before the claim does would not see its lease")
+            .isFalse()
+        assertThat(http.sent.map { it.marker }).containsExactly("newer-patch")
+        assertThat(outboxRepo.findById(put).get().status)
+            .describedAs("requeued once the claim was committed")
+            .isEqualTo(IntegrationCopyStatus.PENDING)
     }
 
     @Test
@@ -487,6 +654,9 @@ class IntegrationCopyOutboxServiceTest(@Autowired private val outboxRepo: Integr
         assertThat(outboxRepo.findById(delivered.id!!)).isEmpty()
     }
 
+    private fun serviceWith(properties: IntegrationsProperties) =
+        IntegrationCopyOutboxService(outboxRepo, routingService, http, properties, clock, transactions)
+
     /** Runs the copies stored so far out of attempts. */
     private fun park() {
         repeat(properties.outbox.maxAttempts) {
@@ -501,7 +671,8 @@ class IntegrationCopyOutboxServiceTest(@Autowired private val outboxRepo: Integr
         deliveredAt: Instant? = null,
         createdAt: Instant = clock.now.minus(Duration.ofDays(30)),
         objectKey: String = "DE/ABC/s1",
-        payload: String? = null
+        payload: String? = null,
+        requeuedAt: Instant? = null
     ) =
         IntegrationCopyOutboxEntity(
             targetCountry = "DE",
@@ -515,7 +686,8 @@ class IntegrationCopyOutboxServiceTest(@Autowired private val outboxRepo: Integr
             createdAt = createdAt,
             nextAttemptAt = createdAt,
             status = status,
-            deliveredAt = deliveredAt
+            deliveredAt = deliveredAt,
+            requeuedAt = requeuedAt
         )
 
     private fun sessionCopy(method: HttpMethod, urlPath: String?, marker: String) =

@@ -61,6 +61,11 @@ class IntegrationCopyOutboxEntity(
         var attempts: Int = 0,
         var lastError: String? = null,
         var deliveredAt: Instant? = null,
+        /**
+         * Set when an operator requeues the row. Only such a row can have been overtaken by a
+         * newer write to the same object, so only such a row may be dropped unsent.
+         */
+        var requeuedAt: Instant? = null,
         // IDENTITY, not the default pooled sequence: each replica would take its own block of
         // ids, and id order would no longer be creation order.
         @Id @GeneratedValue(strategy = GenerationType.IDENTITY) var id: Long? = null

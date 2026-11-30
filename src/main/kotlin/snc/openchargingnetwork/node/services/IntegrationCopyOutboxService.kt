@@ -2,12 +2,14 @@ package snc.openchargingnetwork.node.services
 
 import java.time.Clock
 import java.time.Duration
+import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import org.slf4j.LoggerFactory
 import org.springframework.data.domain.PageRequest
 import org.springframework.http.HttpMethod
 import org.springframework.stereotype.Service
+import org.springframework.transaction.support.TransactionTemplate
 import snc.openchargingnetwork.node.components.HttpClientComponent
 import snc.openchargingnetwork.node.components.logIntegrationCopy
 import snc.openchargingnetwork.node.components.logIntegrationCopyError
@@ -35,7 +37,8 @@ class IntegrationCopyOutboxService(
         private val routingService: RoutingService,
         private val httpClientComponent: HttpClientComponent,
         properties: IntegrationsProperties,
-        private val clock: Clock
+        private val clock: Clock,
+        private val transactions: TransactionTemplate
 ) {
 
     companion object {
@@ -48,6 +51,8 @@ class IntegrationCopyOutboxService(
         private val ORDERED_METHODS = setOf(HttpMethod.PUT, HttpMethod.PATCH, HttpMethod.DELETE)
 
         private const val LEASE_LOST = "lease lost before the send"
+
+        private const val NEVER_REPORTED = "the last attempt never reported its result"
     }
 
     private val settings = properties.outbox
@@ -106,44 +111,64 @@ class IntegrationCopyOutboxService(
     }
 
     /**
-     * Gives every parked copy a full new set of attempts. A requeued write that a newer delivered
-     * write to the same object has overtaken is not sent: it is dropped when its turn comes.
+     * Gives every parked copy that is still within its retention a full new set of attempts. A
+     * requeued write that a newer delivered write to the same object has overtaken is not sent:
+     * it is dropped when its turn comes.
      *
      * @return the number of copies requeued
      */
-    fun requeueParked(): Int = outboxRepo.requeueParked(clock.instant())
+    fun requeueParked(): Int {
+        val now = clock.instant()
+        return outboxRepo.requeueParked(now, parkedCutoff(now))
+    }
 
     /** Deletes delivered and parked copies that are past their retention. */
     fun purgeExpired(): Int {
         val now = clock.instant()
         return outboxRepo.deleteDeliveredBefore(now.minus(Duration.ofHours(settings.deliveredRetentionHours))) +
-                outboxRepo.deleteUndeliveredBefore(now.minus(Duration.ofHours(settings.parkedRetentionHours)))
+                outboxRepo.deleteUndeliveredBefore(parkedCutoff(now))
     }
 
+    private fun parkedCutoff(now: Instant): Instant = now.minus(Duration.ofHours(settings.parkedRetentionHours))
+
+    /** @return true when the copy was handled, so the caller looks for more work */
     private fun attempt(id: Long): Boolean {
         val claimedAt = clock.instant()
         // Whole milliseconds, so the value read back from the database equals the one written:
         // the lease is what identifies this replica's claim when the result is stored.
         val lease = claimedAt.plusMillis(settings.leaseMillis).truncatedTo(ChronoUnit.MILLIS)
-        if (outboxRepo.claim(id, claimedAt, lease) == 0) return false
+        val claimed =
+                transactions.execute {
+                    outboxRepo.lockOlderUnsent(id)
+                    outboxRepo.claim(id, claimedAt, lease)
+                }
+        if (claimed != 1) return false
         val row = outboxRepo.findById(id).orElse(null) ?: return false
 
-        // Only a requeued copy can find a newer delivered write: until it was parked, the newer
-        // one waited for it. Sending it now would put stale data back at the receiver.
-        if (row.objectKey != null && outboxRepo.countNewerDelivered(id) > 0) {
-            if (outboxRepo.deleteHeld(id, lease) > 0) {
+        // Only a requeued copy is dropped for a newer delivered write: until it was parked, the
+        // newer one waited for it, and sending it now would put stale data back at the receiver.
+        // Any other copy that finds one was stored at the same time as the newer write and
+        // became visible later, so nothing has overtaken it and it still has to be sent.
+        if (row.requeuedAt != null && row.objectKey != null && outboxRepo.countNewerDelivered(id) > 0) {
+            val dropped = outboxRepo.deleteHeld(id, lease) > 0
+            if (dropped) {
                 logger.info(
                         "[{}] integration copy {} was dropped unsent: a newer write to the same object was already delivered | {} {} to {}/{} | correlation_id: {}",
                         LOG_TAG, row.id, row.method, row.module, row.targetCountry, row.targetParty,
                         row.correlationId
                 )
             }
-            return false
+            return dropped
         }
         val failure =
-                withMdc(TraceKeys.CORRELATION_ID, row.correlationId) {
-                    send(row) { lease.isAfter(clock.instant()) && outboxRepo.countHeldUnder(id, lease) == 1L }
-                }
+                // The claim counted an attempt beyond the limit, so the replica that made the
+                // last allowed one died or stalled before storing its result. Without this a
+                // copy that takes its sender down every time would be sent forever.
+                if (row.attempts > settings.maxAttempts) NEVER_REPORTED
+                else
+                        withMdc(TraceKeys.CORRELATION_ID, row.correlationId) {
+                            send(row) { lease.isAfter(clock.instant()) && outboxRepo.countHeldUnder(id, lease) == 1L }
+                        }
         if (failure == LEASE_LOST) {
             logger.warn(
                     "[{}] integration copy {} was not sent: this replica's lease ran out before the request | correlation_id: {}",

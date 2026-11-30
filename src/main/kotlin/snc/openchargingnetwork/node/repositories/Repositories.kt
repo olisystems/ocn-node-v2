@@ -142,23 +142,27 @@ private const val SAME_OBJECT =
 
 /**
  * A row may be sent when it is due and free, no older write to the same target, module and object
- * is still pending, and no newer one is being sent. The newer one can only be on its way when the
+ * is still pending, and no newer one holds a claim. The newer one can only hold a claim when the
  * older row was parked and then requeued: its outcome decides whether the older row is still
  * worth sending.
+ *
+ * A claim whose lease ran out has no recorded outcome either: its replica may have delivered the
+ * row and stalled before storing that. So it keeps blocking the older row, and the row that holds
+ * it is taken again without waiting for the older one, or the two would wait for each other.
  */
 private const val SENDABLE =
         """o.status = $PENDING
               and o.nextAttemptAt <= :now
               and (o.lockedUntil is null or o.lockedUntil < :now)
-              and not exists (
+              and (o.lockedUntil is not null or not exists (
                   select 1 from IntegrationCopyOutboxEntity p
                   where p.status = $PENDING
                     and p.id < o.id
                     and $SAME_OBJECT
-              )
+              ))
               and not exists (
                   select 1 from IntegrationCopyOutboxEntity p
-                  where p.lockedUntil >= :now
+                  where p.lockedUntil is not null
                     and p.id > o.id
                     and $SAME_OBJECT
               )"""
@@ -170,10 +174,33 @@ interface IntegrationCopyOutboxRepository : JpaRepository<IntegrationCopyOutboxE
     fun findDueIds(@Param("now") now: Instant, pageable: Pageable): List<Long>
 
     /**
-     * Takes the row for this replica. Returns 0 when another replica got there first: the
-     * database re-checks the condition after waiting for that replica's update. That includes a
-     * replica that already sent the row, failed and set its backoff, and an older write to the
-     * same object that became pending again since the row was listed.
+     * Holds the older writes to the same object that can still be sent or requeued, until the
+     * transaction ends. [claim] reads those rows without locking them, so a requeue that commits
+     * while a claim is running would not see the new lease, nor the claim the requeued row, and
+     * both rows would be sent at once. With the rows held, the requeue waits for the claim.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query(
+            """
+            select p from IntegrationCopyOutboxEntity p
+            where p.payload is not null
+              and exists (
+                  select 1 from IntegrationCopyOutboxEntity o
+                  where o.id = :id
+                    and p.id < o.id
+                    and $SAME_OBJECT
+              )
+            order by p.id
+            """
+    )
+    fun lockOlderUnsent(@Param("id") id: Long): List<IntegrationCopyOutboxEntity>
+
+    /**
+     * Takes the row for this replica, in the transaction that called [lockOlderUnsent]. Returns 0
+     * when another replica got there first: the database re-checks the condition after waiting
+     * for that replica's update. That includes a replica that already sent the row, failed and
+     * set its backoff, and an older write to the same object that became pending again since the
+     * row was listed.
      */
     @Transactional
     @Modifying(clearAutomatically = true)
@@ -239,17 +266,22 @@ interface IntegrationCopyOutboxRepository : JpaRepository<IntegrationCopyOutboxE
     @Query("delete from IntegrationCopyOutboxEntity o where o.id = :id and o.lockedUntil = :lease")
     fun deleteHeld(@Param("id") id: Long, @Param("lease") lease: Instant): Int
 
-    /** Gives every parked row a full new set of attempts. */
+    /**
+     * Gives every parked row a full new set of attempts. A row from before [cutoff] is left to
+     * [deleteUndeliveredBefore], which uses the same cutoff: once pending again it would never
+     * be deleted, and its payload would be sent after the time it may be kept.
+     */
     @Transactional
     @Modifying(clearAutomatically = true)
     @Query(
             """
             update IntegrationCopyOutboxEntity o
-            set o.status = $PENDING, o.attempts = 0, o.nextAttemptAt = :now
+            set o.status = $PENDING, o.attempts = 0, o.nextAttemptAt = :now, o.requeuedAt = :now
             where o.status = $PARKED
+              and o.createdAt >= :cutoff
             """
     )
-    fun requeueParked(@Param("now") now: Instant): Int
+    fun requeueParked(@Param("now") now: Instant, @Param("cutoff") cutoff: Instant): Int
 
     /**
      * A delivered row stays while an older write to the same object can still be sent: it is what

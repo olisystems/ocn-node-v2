@@ -381,18 +381,22 @@ class OcpiRequestHandler<T : Any>(
 
     private fun enqueueIntegrationCopies() {
         // A copy must never change the answer of the main request, so nothing may escape here.
-        val stored = try {
-            val copies = integrationCopies.flatMap { it() }
-            integrationCopies.clear()
-            if (copies.isEmpty()) return
-            copies.map { integrationCopyOutboxService.enqueue(it, verificationStatus?.name) }
+        val copies = try {
+            integrationCopies.flatMap { it() }.also { integrationCopies.clear() }
         } catch (e: Exception) {
-            logger.error(
-                "INTEGRATION_COPY_ENQUEUE_FAILED — integration copy of {} {} was not stored and will not be sent | error: {}",
-                request.method, request.module, e::class.simpleName
-            )
+            logIntegrationCopyNotStored("any party", e)
             return
         }
+        // Each party on its own: one that cannot be stored must not cost the others their copy.
+        val stored = copies.mapNotNull { copy ->
+            try {
+                integrationCopyOutboxService.enqueue(copy, verificationStatus?.name)
+            } catch (e: Exception) {
+                logIntegrationCopyNotStored("${copy.headers.receiver.country}/${copy.headers.receiver.id}", e)
+                null
+            }
+        }
+        if (stored.isEmpty()) return
         // First attempt right away, off the request thread, and of these copies only: retries
         // of other copies belong to the scheduled worker, or every request to the node would
         // spend a thread on a party that is unreachable.
@@ -403,6 +407,13 @@ class OcpiRequestHandler<T : Any>(
                 logger.error("[IntegrationCopyOutbox] Dispatch after enqueue failed: {}", e::class.simpleName)
             }
         }
+    }
+
+    private fun logIntegrationCopyNotStored(party: String, e: Exception) {
+        logger.error(
+            "INTEGRATION_COPY_ENQUEUE_FAILED — integration copy of {} {} to {} was not stored and will not be sent | error: {}",
+            request.method, request.module, party, e::class.simpleName
+        )
     }
 
     /**

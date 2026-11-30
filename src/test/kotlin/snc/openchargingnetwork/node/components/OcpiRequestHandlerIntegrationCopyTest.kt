@@ -73,7 +73,7 @@ class OcpiRequestHandlerIntegrationCopyTest {
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun handler(): OcpiRequestHandler<Unit> {
+    private fun handler(integrations: IntegrationsProperties = IntegrationsProperties()): OcpiRequestHandler<Unit> {
         whenever(routingService.getReceiverType(any())).thenReturn(Receiver.LOCAL)
         whenever(routingService.prepareLocalPlatformRequest(any(), any())).thenReturn(Pair("http://msp.test/sessions", request.headers))
         whenever(protocolTransformService.adaptOutboundRequest(any())).thenReturn(request)
@@ -89,7 +89,7 @@ class OcpiRequestHandlerIntegrationCopyTest {
             Mockito.mock(WalletService::class.java),
             Mockito.mock(AsyncTaskService::class.java),
             responseHandlerBuilder,
-            IntegrationsRoutingService(registryService, IntegrationsProperties()),
+            IntegrationsRoutingService(registryService, integrations),
             outbox,
             protocolTransformService,
             NodeProperties().apply { signatures = false },
@@ -170,5 +170,23 @@ class OcpiRequestHandlerIntegrationCopyTest {
 
         assertThat(responseHandler).isNotNull()
         verify(outbox, never()).dispatch(any())
+    }
+
+    @Test
+    fun `a party whose copy cannot be stored does not cost the other parties theirs`() {
+        val handler = handler(IntegrationsProperties().apply { targets.sessions = listOf("DE/AAA", "DE/BBB", "DE/CCC") })
+        mainForwardAnswers(1000)
+        whenever(outbox.enqueue(any(), anyOrNull())).thenAnswer {
+            when (it.getArgument<OcpiRequestVariables>(0).headers.receiver.id) {
+                "AAA" -> 7L
+                "BBB" -> throw IllegalStateException("payload cannot be written")
+                else -> 9L
+            }
+        }
+
+        val responseHandler = handler.forwardIntegrationsAsync(ModuleID.SESSIONS).forwardDefault()
+
+        assertThat(responseHandler).isNotNull()
+        verify(outbox).dispatch(listOf(7L, 9L))
     }
 }
