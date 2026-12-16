@@ -80,7 +80,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
-          if [ "$PRERELEASE" = "true" ]; then apps="int"; else apps="int prod"; fi
+          if [ "$PRERELEASE" = "true" ]; then apps="int"; else apps="int prod transit-prod"; fi
           echo "APPS=$apps" >> "$GITHUB_ENV"
           for app in $apps; do
             yq -i '.spec.source.targetRevision = env(TAG)' "infra/argo/$app.yaml"
