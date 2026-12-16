@@ -1,0 +1,36 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ocn-node-v2-transit-prod
+  namespace: argocd
+  labels:
+    repo: ocn-node-v2
+    env: transit-prod
+spec:
+  project: banula
+  source:
+    repoURL: https://github.com/olisystems/ocn-node-v2.git
+    targetRevision: v1.13.0
+    path: infra/helm
+    helm:
+      parameters:
+        - name: oli-app.image.tag
+          value: "v1.13.0"
+      valueFiles:
+        - values.yaml
+        - values.prod.yaml
+      # Overrides values.prod.yaml while banula-prod still runs on the old cluster (OD-106).
+      valuesObject:
+        oli-app:
+          gateway:
+            parentRef:
+              name: transit-gateway
+              namespace: transit-prod
+            hosts:
+              - transit.oli-system.com
+  destination:
+    name: move-prod-cluster
+    namespace: transit-prod
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
