@@ -37,10 +37,11 @@ enum class IntegrationCopyStatus {
                         // For the lookups of other writes to the same object, made on every claim.
                         Index(
                                 name = "idx_integration_copy_outbox_object",
-                                columnList = "targetCountry, targetParty, module, objectKey, status"
+                                columnList = "targetCountry, targetParty, targetEndpoint, module, objectKey, status"
                         )]
 )
 class IntegrationCopyOutboxEntity(
+        /** The party a copy goes to over OCN; both empty for a copy to [targetEndpoint]. */
         val targetCountry: String,
         val targetParty: String,
         val module: String,
@@ -68,5 +69,13 @@ class IntegrationCopyOutboxEntity(
         var requeuedAt: Instant? = null,
         // IDENTITY, not the default pooled sequence: each replica would take its own block of
         // ids, and id order would no longer be creation order.
-        @Id @GeneratedValue(strategy = GenerationType.IDENTITY) var id: Long? = null
-)
+        @Id @GeneratedValue(strategy = GenerationType.IDENTITY) var id: Long? = null,
+        /**
+         * The plugin endpoint a copy goes to over plain HTTP (see IntegrationTarget.Endpoint), or
+         * null for a copy to a party. Its URL and headers are looked up on every send.
+         */
+        val targetEndpoint: String? = null
+) {
+    /** Who the copy goes to, for log lines. */
+    fun targetLabel(): String = targetEndpoint?.let { "endpoint $it" } ?: "$targetCountry/$targetParty"
+}

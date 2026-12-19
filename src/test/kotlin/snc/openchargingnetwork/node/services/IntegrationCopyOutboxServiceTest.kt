@@ -44,6 +44,10 @@ import snc.openchargingnetwork.node.models.ocpi.BasicRole
 import snc.openchargingnetwork.node.models.ocpi.InterfaceRole
 import snc.openchargingnetwork.node.models.ocpi.ModuleID
 import snc.openchargingnetwork.node.models.ocpi.OcpiRequestVariables
+import snc.openchargingnetwork.node.plugins.core.IntegrationCopyRequest
+import snc.openchargingnetwork.node.plugins.core.IntegrationEndpoint
+import snc.openchargingnetwork.node.plugins.core.IntegrationTarget
+import snc.openchargingnetwork.node.plugins.core.IntegrationTargetProvider
 import snc.openchargingnetwork.node.repositories.IntegrationCopyOutboxRepository
 
 /** The outbox against a real database; only the routing lookup and the HTTP call are replaced. */
@@ -58,6 +62,16 @@ class IntegrationCopyOutboxServiceTest(
     private val clock = MutableClock(Instant.parse("2026-01-01T00:00:00Z"))
     private val http = ScriptedHttpClient()
     private val routingService = Mockito.mock(RoutingService::class.java)
+    private val endpoints = mutableMapOf<String, IntegrationEndpoint>()
+    private val integrationsRoutingService =
+        IntegrationsRoutingService(
+            listOf(
+                object : IntegrationTargetProvider {
+                    override fun targets(request: IntegrationCopyRequest) = emptyList<IntegrationTarget>()
+                    override fun endpoint(endpointId: String) = endpoints[endpointId]
+                }
+            )
+        )
     private val properties = IntegrationsProperties().apply { outbox.maxAttempts = 3 }
     private val service = serviceWith(properties)
 
@@ -68,6 +82,7 @@ class IntegrationCopyOutboxServiceTest(
     fun setUp() {
         outboxRepo.deleteAll()
         http.reset()
+        endpoints.clear()
         logAppender.list.clear()
         serviceLogger.addAppender(logAppender)
         whenever(routingService.getReceiverType(target)).thenReturn(Receiver.LOCAL)
@@ -483,7 +498,7 @@ class IntegrationCopyOutboxServiceTest(
                     return claimed
                 }
             }
-        val claiming = IntegrationCopyOutboxService(claimThenRequeue, routingService, http, properties, clock, transactions)
+        val claiming = IntegrationCopyOutboxService(claimThenRequeue, routingService, integrationsRoutingService, http, properties, clock, transactions)
 
         claiming.dispatch(listOf(patch))
         pool.shutdown()
@@ -661,8 +676,59 @@ class IntegrationCopyOutboxServiceTest(
         assertThat(outboxRepo.findById(delivered.id!!)).isEmpty()
     }
 
+    @Test
+    fun `a copy to an endpoint is sent over plain HTTP with the endpoint's headers and not the sender's token`() {
+        endpoints["forward-rule:r1"] =
+            IntegrationEndpoint("http://cdr-adapter.test/api/v1/internal/ocpi/2.2.1/", mapOf("x-api-key" to "secret-key"))
+        service.enqueue(sessionCopy(HttpMethod.PUT, "/DE/ABC/s1", "s1-put", endpointId = "forward-rule:r1"), "VERIFIED")
+
+        service.dispatchDue()
+
+        val sent = http.sent.single()
+        assertThat(sent.url).isEqualTo("http://cdr-adapter.test/api/v1/internal/ocpi/2.2.1/sessions/DE/ABC/s1")
+        assertThat(sent.method).isEqualTo(HttpMethod.PUT)
+        assertThat(sent.marker).isEqualTo("s1-put")
+        assertThat(sent.headers["x-api-key"]).isEqualTo("secret-key")
+        assertThat(sent.headers).doesNotContainKeys("Authorization", "OCN-Signature")
+        assertThat(sent.headers["OCPI-from-party-id"]).isEqualTo("ABC")
+        assertThat(sent.headers["OCPI-to-party-id"]).isEqualTo("OLI")
+        assertThat(sent.headers["X-Correlation-ID"]).isEqualTo("cid-1")
+        assertThat(sent.headers["X-Request-ID"]).isNotEqualTo("rid-1")
+        val row = outboxRepo.findAll().single()
+        assertThat(row.status).isEqualTo(IntegrationCopyStatus.DELIVERED)
+        assertThat(row.targetEndpoint).isEqualTo("forward-rule:r1")
+        assertThat(row.targetCountry).isEmpty()
+    }
+
+    @Test
+    fun `a copy to an endpoint no plugin knows any more is parked at once`() {
+        service.enqueue(sessionCopy(HttpMethod.POST, null, "cdr-1", endpointId = "forward-rule:gone"), null)
+
+        service.dispatchDue()
+
+        assertThat(http.sent).isEmpty()
+        val row = outboxRepo.findAll().single()
+        assertThat(row.status).isEqualTo(IntegrationCopyStatus.PARKED)
+        assertThat(row.attempts).isEqualTo(1)
+    }
+
+    @Test
+    fun `writes to one object wait per target, so a failing endpoint does not hold back the party`() {
+        endpoints["forward-rule:r1"] = IntegrationEndpoint("http://cdr-adapter.test")
+        service.enqueue(sessionCopy(HttpMethod.PUT, "/DE/ABC/s1", "endpoint-put", endpointId = "forward-rule:r1"), null)
+        service.enqueue(sessionCopy(HttpMethod.PUT, "/DE/ABC/s1", "party-put"), null)
+        service.enqueue(sessionCopy(HttpMethod.PATCH, "/DE/ABC/s1", "endpoint-patch", endpointId = "forward-rule:r1"), null)
+        http.script(Outcome.Unreachable)
+
+        service.dispatchDue()
+
+        assertThat(http.sent.map { it.marker })
+            .describedAs("the endpoint's patch waits for its put; the party's copy does not")
+            .containsExactly("endpoint-put", "party-put")
+    }
+
     private fun serviceWith(properties: IntegrationsProperties) =
-        IntegrationCopyOutboxService(outboxRepo, routingService, http, properties, clock, transactions)
+        IntegrationCopyOutboxService(outboxRepo, routingService, integrationsRoutingService, http, properties, clock, transactions)
 
     /** Runs the copies stored so far out of attempts. */
     private fun park() {
@@ -697,7 +763,10 @@ class IntegrationCopyOutboxServiceTest(
             requeuedAt = requeuedAt
         )
 
-    private fun sessionCopy(method: HttpMethod, urlPath: String?, marker: String) =
+    private fun sessionCopy(method: HttpMethod, urlPath: String?, marker: String, endpointId: String? = null) =
+        IntegrationCopy(sessionRequest(method, urlPath, marker), endpointId)
+
+    private fun sessionRequest(method: HttpMethod, urlPath: String?, marker: String) =
         OcpiRequestVariables(
             module = ModuleID.SESSIONS,
             interfaceRole = InterfaceRole.RECEIVER,
@@ -725,7 +794,7 @@ class IntegrationCopyOutboxServiceTest(
 
     private enum class Outcome { Accepted, Rejected, Unreachable }
 
-    private class SentRequest(val headers: Map<String, String>, body: Any?) {
+    private class SentRequest(val url: String, val method: HttpMethod, val headers: Map<String, String>, body: Any?) {
         val marker: String = Regex("\"id\":\"([^\"]+)\"").find(body.toString())!!.groupValues[1]
     }
 
@@ -752,7 +821,7 @@ class IntegrationCopyOutboxServiceTest(
             headers: Map<String, String>,
             queryParams: Map<String, String>
         ): SyncedHttpResponse {
-            sent += SentRequest(headers, body)
+            sent += SentRequest(endpoint, method, headers, body)
             duringNextSend?.also { duringNextSend = null }?.invoke()
             return when (outcomes.removeFirstOrNull() ?: Outcome.Accepted) {
                 Outcome.Accepted -> ocpiResponse(1000)

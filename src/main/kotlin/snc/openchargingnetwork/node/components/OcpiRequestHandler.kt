@@ -32,6 +32,7 @@ import snc.openchargingnetwork.node.models.exceptions.OcpiHubUnknownReceiverExce
 import snc.openchargingnetwork.node.models.ocpi.BasicRole
 import snc.openchargingnetwork.node.models.ocpi.ModuleID
 import org.springframework.context.ApplicationEventPublisher
+import snc.openchargingnetwork.node.plugins.core.IntegrationTarget
 import snc.openchargingnetwork.node.plugins.core.OcpiObjectEvent
 import snc.openchargingnetwork.node.plugins.core.OcpiObjectEventPhase
 import snc.openchargingnetwork.node.models.ocpi.OcpiRequestVariables
@@ -154,7 +155,7 @@ class OcpiRequestHandler<T : Any>(
         tagOcpiRoute(request.resolveModuleId(), request.interfaceRole.id)
     }
 
-    private val integrationCopies = mutableListOf<() -> List<OcpiRequestVariables>>()
+    private val integrationCopies = mutableListOf<() -> List<IntegrationCopy>>()
 
     /** Validate a request that the node will broadcast instead of forwarding to one receiver. */
     fun validateIncomingForBroadcast(): OcpiRequestHandler<T> {
@@ -338,34 +339,49 @@ class OcpiRequestHandler<T : Any>(
     }
 
     /**
-     * Registers a copy of this request for the integration parties of the receiver. The copies
-     * are stored in the outbox only once the main forward was accepted: by [forwardDefault] of
-     * this handler, or by [enqueueIntegrationCopiesIfAccepted] when the main forward runs elsewhere.
+     * Registers a copy of this request for the integration targets of the receiver interface. The
+     * copies are stored in the outbox only once the main forward was accepted: by [forwardDefault]
+     * of this handler, or by [enqueueIntegrationCopiesIfAccepted] when the main forward runs
+     * elsewhere.
+     *
+     * @param validate false when the main forward validates the request itself before the copies
+     * are stored (the hub broadcast of [NodeObjectRoutingService] has its own validation, which
+     * this one must not replace)
      */
-    fun forwardIntegrationsAsync(module: ModuleID): OcpiRequestHandler<T> {
-        validateIncoming()
+    fun forwardIntegrationsAsync(module: ModuleID, validate: Boolean = true): OcpiRequestHandler<T> {
+        if (validate) {
+            validateIncoming()
+        }
         integrationCopies += {
-            integrationsRoutingService
-                    .getIntegrationReceivingParties(module, request.headers.receiver)
-                    .map { party ->
+            integrationsRoutingService.receiverTargets(module, request).map { target ->
+                when (target) {
+                    is IntegrationTarget.Party -> {
+                        val party = target.party
                         val copy = request.copy(headers = request.headers.copy(receiver = party))
                         val rewriteFields = mapOf(
                                 "$['headers']['ocpi-to-country-code']" to party.country,
                                 "$['headers']['ocpi-to-party-id']" to party.id
                         )
                         copy.headers.signature = rewriteAndSign(copy.toSignedValues(), rewriteFields)
-                        copy
+                        IntegrationCopy(copy)
                     }
+                    is IntegrationTarget.Endpoint -> IntegrationCopy(request, target.endpointId)
+                }
+            }
         }
         return this
     }
 
-    /** Same as [forwardIntegrationsAsync], for the integration parties of the sender. */
+    /** Same as [forwardIntegrationsAsync], for the integration targets of the sender interface. */
     fun forwardSenderIntegrationsAsync(module: ModuleID): OcpiRequestHandler<T> {
         integrationCopies += {
-            integrationsRoutingService
-                    .getSenderIntegrationReceivingParties(module, request.headers.sender)
-                    .map { party -> request.copy(headers = request.headers.copy(receiver = party)) }
+            integrationsRoutingService.senderTargets(module, request).map { target ->
+                when (target) {
+                    is IntegrationTarget.Party ->
+                            IntegrationCopy(request.copy(headers = request.headers.copy(receiver = target.party)))
+                    is IntegrationTarget.Endpoint -> IntegrationCopy(request, target.endpointId)
+                }
+            }
         }
         return this
     }
@@ -384,15 +400,15 @@ class OcpiRequestHandler<T : Any>(
         val copies = try {
             integrationCopies.flatMap { it() }.also { integrationCopies.clear() }
         } catch (e: Exception) {
-            logIntegrationCopyNotStored("any party", e)
+            logIntegrationCopyNotStored("any target", e)
             return
         }
-        // Each party on its own: one that cannot be stored must not cost the others their copy.
+        // Each target on its own: one that cannot be stored must not cost the others their copy.
         val stored = copies.mapNotNull { copy ->
             try {
                 integrationCopyOutboxService.enqueue(copy, verificationStatus?.name)
             } catch (e: Exception) {
-                logIntegrationCopyNotStored("${copy.headers.receiver.country}/${copy.headers.receiver.id}", e)
+                logIntegrationCopyNotStored(copy.targetLabel(), e)
                 null
             }
         }

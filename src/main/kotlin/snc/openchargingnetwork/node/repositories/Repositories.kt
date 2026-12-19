@@ -134,9 +134,11 @@ private const val PENDING = "$STATUS.PENDING"
 private const val DELIVERED = "$STATUS.DELIVERED"
 private const val PARKED = "$STATUS.PARKED"
 
+// A copy to an endpoint has an empty country and party, so the endpoint tells targets apart.
 private const val SAME_OBJECT =
         """p.targetCountry = o.targetCountry
                     and p.targetParty = o.targetParty
+                    and coalesce(p.targetEndpoint, '') = coalesce(o.targetEndpoint, '')
                     and p.module = o.module
                     and p.objectKey = o.objectKey"""
 
@@ -222,7 +224,7 @@ interface IntegrationCopyOutboxRepository : JpaRepository<IntegrationCopyOutboxE
     @Query("select count(o) from IntegrationCopyOutboxEntity o where o.id = :id and o.lockedUntil = :lease")
     fun countHeldUnder(@Param("id") id: Long, @Param("lease") lease: Instant): Long
 
-    /** Newer writes to the same target, module and object that the party already accepted. */
+    /** Newer writes to the same target, module and object that the target already accepted. */
     @Query(
             """
             select count(p) from IntegrationCopyOutboxEntity o, IntegrationCopyOutboxEntity p

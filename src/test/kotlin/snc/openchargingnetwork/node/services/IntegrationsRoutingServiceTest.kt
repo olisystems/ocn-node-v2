@@ -1,52 +1,93 @@
 package snc.openchargingnetwork.node.services
 
 import org.assertj.core.api.Assertions.assertThat
-import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
-import org.mockito.Mockito
-import snc.openchargingnetwork.node.config.IntegrationsProperties
+import org.springframework.http.HttpMethod
+import snc.openchargingnetwork.node.models.OcnHeaders
 import snc.openchargingnetwork.node.models.ocpi.BasicRole
+import snc.openchargingnetwork.node.models.ocpi.InterfaceRole
 import snc.openchargingnetwork.node.models.ocpi.ModuleID
+import snc.openchargingnetwork.node.models.ocpi.OcpiRequestVariables
+import snc.openchargingnetwork.node.plugins.core.IntegrationCopyRequest
+import snc.openchargingnetwork.node.plugins.core.IntegrationEndpoint
+import snc.openchargingnetwork.node.plugins.core.IntegrationTarget
+import snc.openchargingnetwork.node.plugins.core.IntegrationTargetProvider
 
 class IntegrationsRoutingServiceTest {
 
-    private val registryService = Mockito.mock(RegistryService::class.java)
     private val sender = BasicRole("ABC", "DE")
+    private val receiver = BasicRole("MSP", "DE")
+
+    private fun request(module: ModuleID = ModuleID.SESSIONS, role: InterfaceRole = InterfaceRole.RECEIVER) =
+        OcpiRequestVariables(
+            module = module,
+            interfaceRole = role,
+            method = HttpMethod.PUT,
+            headers = OcnHeaders("Token t", null, "rid", "cid", sender, receiver)
+        )
+
+    private class Provider(
+        private val answer: (IntegrationCopyRequest) -> List<IntegrationTarget>,
+        private val endpoints: Map<String, IntegrationEndpoint> = emptyMap()
+    ) : IntegrationTargetProvider {
+        override fun targets(request: IntegrationCopyRequest) = answer(request)
+        override fun endpoint(endpointId: String) = endpoints[endpointId]
+    }
+
+    private fun party(id: String, country: String = "DE") = IntegrationTarget.Party(BasicRole(id, country))
 
     @Test
-    fun `without configuration the targets are the ones that used to be hardcoded`() {
-        val service = IntegrationsRoutingService(registryService, IntegrationsProperties())
+    fun `without a provider there is no target`() {
+        val service = IntegrationsRoutingService(emptyList())
 
-        listOf(ModuleID.CDRS, ModuleID.TOKENS, ModuleID.SESSIONS).forEach {
-            assertThat(service.getIntegrationReceivingParties(it, sender)).containsExactly(BasicRole("OLI", "DE"))
-            assertThat(service.getSenderIntegrationReceivingParties(it, sender)).containsExactly(BasicRole("OLI", "DE"))
-        }
-        listOf(ModuleID.LOCATIONS, ModuleID.TARIFFS).forEach {
-            assertThat(service.getIntegrationReceivingParties(it, sender)).containsExactly(BasicRole("BAN", "DE"))
-        }
-        assertThat(service.getIntegrationReceivingParties(ModuleID.COMMANDS, sender)).isEmpty()
-        assertThat(service.getIntegrationReceivingParties(ModuleID.SESSIONS, BasicRole("OLI", "DE"))).isEmpty()
+        assertThat(service.receiverTargets(ModuleID.CDRS, request(ModuleID.CDRS))).isEmpty()
+        assertThat(service.endpoint("anything")).isNull()
     }
 
     @Test
-    fun `targets come from the properties`() {
-        val properties =
-            IntegrationsProperties().apply {
-                targets.sessions = listOf("nl/xyz", " DE/OLI ")
-                targets.cdrs = listOf("")
-            }
-        val service = IntegrationsRoutingService(registryService, properties)
+    fun `targets of every provider are combined without duplicates`() {
+        val service =
+            IntegrationsRoutingService(
+                listOf(
+                    Provider({ listOf(party("OLI"), IntegrationTarget.Endpoint("e1")) }),
+                    Provider({ listOf(party("oli", "de"), party("XYZ", "NL"), IntegrationTarget.Endpoint("e1")) })
+                )
+            )
 
-        assertThat(service.getIntegrationReceivingParties(ModuleID.SESSIONS, sender))
-            .containsExactly(BasicRole("XYZ", "NL"), BasicRole("OLI", "DE"))
-        assertThat(service.getIntegrationReceivingParties(ModuleID.CDRS, sender)).isEmpty()
+        assertThat(service.receiverTargets(ModuleID.SESSIONS, request()))
+            .containsExactly(party("OLI"), IntegrationTarget.Endpoint("e1"), party("XYZ", "NL"))
     }
 
     @Test
-    fun `a malformed target fails at startup`() {
-        val properties = IntegrationsProperties().apply { targets.tokens = listOf("DEOLI") }
+    fun `a push is never copied to its receiver and a pull never to its sender`() {
+        val service = IntegrationsRoutingService(listOf(Provider({ listOf(party("MSP"), party("ABC"), party("OLI")) })))
 
-        assertThatThrownBy { IntegrationsRoutingService(registryService, properties) }
-            .isInstanceOf(IllegalArgumentException::class.java)
+        assertThat(service.receiverTargets(ModuleID.SESSIONS, request())).containsExactly(party("ABC"), party("OLI"))
+        assertThat(service.senderTargets(ModuleID.CDRS, request(ModuleID.CDRS, InterfaceRole.SENDER)))
+            .containsExactly(party("MSP"), party("OLI"))
+    }
+
+    @Test
+    fun `the provider learns the module, interface, method and parties of the request`() {
+        var asked: IntegrationCopyRequest? = null
+        val service = IntegrationsRoutingService(listOf(Provider({ asked = it; emptyList() })))
+
+        service.senderTargets(ModuleID.TOKENS, request(ModuleID.TOKENS, InterfaceRole.SENDER))
+
+        assertThat(asked).isEqualTo(
+            IntegrationCopyRequest(ModuleID.TOKENS, InterfaceRole.SENDER, HttpMethod.PUT, sender, receiver)
+        )
+    }
+
+    @Test
+    fun `an endpoint is resolved by the provider that knows it`() {
+        val endpoint = IntegrationEndpoint("http://cdr-adapter.test/ocpi", mapOf("x-api-key" to "k"))
+        val service =
+            IntegrationsRoutingService(
+                listOf(Provider({ emptyList() }), Provider({ emptyList() }, mapOf("e1" to endpoint)))
+            )
+
+        assertThat(service.endpoint("e1")).isEqualTo(endpoint)
+        assertThat(service.endpoint("e2")).isNull()
     }
 }

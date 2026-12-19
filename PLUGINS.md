@@ -97,11 +97,30 @@ class MyListener(private val service: MyService) {
 
 The node publishes `OcpiObjectEvent` on the application event bus for `REQUEST_BODY` and `RESPONSE_DATA` phases.
 
-### 5. Protocol adapters and version contributors
+### 5. Integration copies (forward rules)
+
+The node makes no integration copies of its own. A bean implementing `IntegrationTargetProvider` decides, for every request of a module that offers copies, where an extra copy goes:
+
+```kotlin
+@Component
+class MyTargets : IntegrationTargetProvider {
+    override fun targets(request: IntegrationCopyRequest): List<IntegrationTarget> =
+        if (request.module == ModuleID.CDRS) listOf(IntegrationTarget.Party(BasicRole("OLI", "DE"))) else emptyList()
+}
+```
+
+- `IntegrationTarget.Party`: sent over OCN, addressed (and for pushes signed) as if that party were the receiver.
+- `IntegrationTarget.Endpoint(endpointId)`: sent over plain HTTP to `{baseUrl}/{module}/{path}`. Only the id is stored with the copy; the node asks `endpoint(endpointId)` for the URL and headers on every send, and parks the copy when no provider knows the id any more.
+
+Copies are stored in the outbox once the main forward was accepted and retried for about a day (`ocn.integrations.outbox.*`). Modules with copies: sessions, cdrs and tokens (pushes, receiver GETs and the sender GETs of cdrs and tokens), locations and tariffs (pushes). `targets` runs on the request thread, so keep it in memory.
+
+The marketplace plugin (`ocn-node-marketplace-plugin`) is the provider in use: forward rules managed from transit-dashboard. Without it loaded the node sends no copies, including the ones to the CDR adapter.
+
+### 6. Protocol adapters and version contributors
 
 Provide Spring beans implementing `OcpiProtocolAdapter` or `OcpiVersionContributor`; the node injects `List<...>` of all implementations.
 
-### 6. Build a thin JAR
+### 7. Build a thin JAR
 
 The plugin JAR must **not** bundle the node or Spring Boot. It should contain:
 
