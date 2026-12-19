@@ -19,9 +19,21 @@ import snc.openchargingnetwork.node.models.Receiver
 import snc.openchargingnetwork.node.models.entities.IntegrationCopyOutboxEntity
 import snc.openchargingnetwork.node.models.entities.IntegrationCopyStatus
 import snc.openchargingnetwork.node.models.ocpi.OcpiRequestVariables
+import snc.openchargingnetwork.node.plugins.core.IntegrationEndpoint
 import snc.openchargingnetwork.node.repositories.IntegrationCopyOutboxRepository
 import snc.openchargingnetwork.node.tools.TraceKeys
+import snc.openchargingnetwork.node.tools.generateUUIDv4Token
+import snc.openchargingnetwork.node.tools.urlJoin
 import snc.openchargingnetwork.node.tools.withMdc
+
+/**
+ * One integration copy before it is stored: [request] is addressed to the target party, or, for
+ * a copy to a plugin endpoint ([endpointId] set), left as the original request.
+ */
+data class IntegrationCopy(val request: OcpiRequestVariables, val endpointId: String? = null) {
+    fun targetLabel(): String =
+            endpointId?.let { "endpoint $it" } ?: "${request.headers.receiver.country}/${request.headers.receiver.id}"
+}
 
 /**
  * Database outbox for integration copies. A copy is stored once the main forward was accepted,
@@ -35,6 +47,7 @@ import snc.openchargingnetwork.node.tools.withMdc
 class IntegrationCopyOutboxService(
         private val outboxRepo: IntegrationCopyOutboxRepository,
         private val routingService: RoutingService,
+        private val integrationsRoutingService: IntegrationsRoutingService,
         private val httpClientComponent: HttpClientComponent,
         properties: IntegrationsProperties,
         private val clock: Clock,
@@ -53,6 +66,11 @@ class IntegrationCopyOutboxService(
         private const val LEASE_LOST = "lease lost before the send"
 
         private const val NEVER_REPORTED = "the last attempt never reported its result"
+
+        // A copy whose endpoint no plugin knows any more can never be sent, so it is parked at once.
+        private const val ENDPOINT_GONE = "no plugin knows the endpoint any more"
+
+        private const val MAX_ENDPOINT_ID_LENGTH = 255
     }
 
     private val settings = properties.outbox
@@ -60,25 +78,31 @@ class IntegrationCopyOutboxService(
     private val dispatchingDue = AtomicBoolean(false)
 
     /**
-     * @param copy the request to send, already addressed to the integration party
+     * @param copy the request to send and where to
      * @param verificationStatus signature verification result of the original request
      * @return the outbox id of the stored copy
      */
-    fun enqueue(copy: OcpiRequestVariables, verificationStatus: String?): Long {
+    fun enqueue(copy: IntegrationCopy, verificationStatus: String?): Long {
         val now = clock.instant()
-        // The sender's token is not needed to resend: the target's own token is looked up for
-        // each attempt.
-        val stored = copy.copy(headers = copy.headers.copy(authorization = ""))
+        val endpointId = copy.endpointId
+        require(endpointId == null || endpointId.length <= MAX_ENDPOINT_ID_LENGTH) {
+            "Integration endpoint id is longer than $MAX_ENDPOINT_ID_LENGTH characters"
+        }
+        val request = copy.request
+        // The sender's token is not needed to resend: the target's own token (or the endpoint's
+        // headers) is looked up for each attempt.
+        val stored = request.copy(headers = request.headers.copy(authorization = ""))
         return outboxRepo.save(
                 IntegrationCopyOutboxEntity(
-                        targetCountry = copy.headers.receiver.country,
-                        targetParty = copy.headers.receiver.id,
-                        module = copy.resolveModuleId(),
-                        method = copy.method.name(),
-                        objectKey = copy.urlPath?.trim('/')?.takeIf { copy.method in ORDERED_METHODS && it.isNotEmpty() },
+                        targetCountry = if (endpointId == null) request.headers.receiver.country else "",
+                        targetParty = if (endpointId == null) request.headers.receiver.id else "",
+                        targetEndpoint = endpointId,
+                        module = request.resolveModuleId(),
+                        method = request.method.name(),
+                        objectKey = request.urlPath?.trim('/')?.takeIf { request.method in ORDERED_METHODS && it.isNotEmpty() },
                         payload = httpClientComponent.mapper.writeValueAsString(stored),
                         verificationStatus = verificationStatus,
-                        correlationId = copy.headers.correlationID.take(255),
+                        correlationId = request.headers.correlationID.take(255),
                         createdAt = now,
                         nextAttemptAt = now
                 )
@@ -153,8 +177,8 @@ class IntegrationCopyOutboxService(
             val dropped = outboxRepo.deleteHeld(id, lease) > 0
             if (dropped) {
                 logger.info(
-                        "[{}] integration copy {} was dropped unsent: a newer write to the same object was already delivered | {} {} to {}/{} | correlation_id: {}",
-                        LOG_TAG, row.id, row.method, row.module, row.targetCountry, row.targetParty,
+                        "[{}] integration copy {} was dropped unsent: a newer write to the same object was already delivered | {} {} to {} | correlation_id: {}",
+                        LOG_TAG, row.id, row.method, row.module, row.targetLabel(),
                         row.correlationId
                 )
             }
@@ -184,7 +208,7 @@ class IntegrationCopyOutboxService(
                 row.deliveredAt = now
                 row.payload = null
             }
-            row.attempts >= settings.maxAttempts -> row.status = IntegrationCopyStatus.PARKED
+            row.attempts >= settings.maxAttempts || failure == ENDPOINT_GONE -> row.status = IntegrationCopyStatus.PARKED
             else -> row.nextAttemptAt = now.plusMillis(backoffMillis(row.attempts))
         }
         val stored =
@@ -196,8 +220,8 @@ class IntegrationCopyOutboxService(
             )
         } else if (row.status == IntegrationCopyStatus.PARKED) {
             logger.error(
-                    "INTEGRATION_COPY_PARKED — integration copy gave up | outbox id: {} | {} {} to {}/{} | attempts: {} | last error: {} | correlation_id: {}",
-                    row.id, row.method, row.module, row.targetCountry, row.targetParty, row.attempts,
+                    "INTEGRATION_COPY_PARKED — integration copy gave up | outbox id: {} | {} {} to {} | attempts: {} | last error: {} | correlation_id: {}",
+                    row.id, row.method, row.module, row.targetLabel(), row.attempts,
                     failure, row.correlationId
             )
         }
@@ -216,6 +240,23 @@ class IntegrationCopyOutboxService(
         var outRequestId: String? = null
         return try {
             request = httpClientComponent.convertToRequestVariables(row.payload!!)
+            val endpointId = row.targetEndpoint
+            if (endpointId != null) {
+                val endpoint = integrationsRoutingService.endpoint(endpointId)
+                if (endpoint == null) {
+                    logger.error(
+                            "[{}] FAILED — integration copy {} of {} {} cannot be sent: no plugin knows endpoint {} any more | correlation_id: {}",
+                            LOG_TAG, row.id, row.method, row.module, endpointId, row.correlationId
+                    )
+                    return ENDPOINT_GONE
+                }
+                outRequestId = generateUUIDv4Token()
+                if (!stillHeld()) return LEASE_LOST
+                val response = sendToEndpoint(request, endpoint, outRequestId)
+                logger.logIntegrationCopy(LOG_TAG, request, row.targetLabel(), outRequestId, response)
+                return if (response.isOcpiSuccess()) null
+                else "HTTP ${response.statusCode}, OCPI ${response.body?.statusCode}"
+            }
             val response: OcpiHttpResponse<Any> =
                     when (routingService.getReceiverType(request.headers.receiver)) {
                         Receiver.LOCAL -> {
@@ -235,7 +276,7 @@ class IntegrationCopyOutboxService(
                             httpClientComponent.postOcnMessage(url, headers, body)
                         }
                     }
-            logger.logIntegrationCopy(LOG_TAG, request, request.headers.receiver, outRequestId, response)
+            logger.logIntegrationCopy(LOG_TAG, request, row.targetLabel(), outRequestId, response)
             if (response.isOcpiSuccess()) null
             else "HTTP ${response.statusCode}, OCPI ${response.body?.statusCode}"
         } catch (e: Exception) {
@@ -244,10 +285,43 @@ class IntegrationCopyOutboxService(
                 // The exception text of a parse failure can quote the payload, so only its type is logged.
                 logger.error("[{}] FAILED — integration copy {} could not be read from the outbox | error: {}", LOG_TAG, row.id, reason)
             } else {
-                logger.logIntegrationCopyError(LOG_TAG, request, request.headers.receiver, outRequestId, e)
+                logger.logIntegrationCopyError(LOG_TAG, request, row.targetLabel(), outRequestId, e)
             }
             reason
         }
+    }
+
+    /**
+     * Sends a copy to a plugin endpoint: `{baseUrl}/{module}/{url path}` with the request's
+     * method, query and body, its routing and trace headers, and the endpoint's own headers. The
+     * sender's Authorization and the OCN signature are for the original receiver and stay here.
+     */
+    private fun sendToEndpoint(
+            request: OcpiRequestVariables,
+            endpoint: IntegrationEndpoint,
+            outRequestId: String
+    ): OcpiHttpResponse<Any> {
+        val url = urlJoin(endpoint.baseUrl, request.resolveModuleId(), request.urlPath)
+        val headers: MutableMap<String, String?> =
+                request.headers.copy(requestID = outRequestId).toMap(routingHeaders = true)
+        headers.remove("Authorization")
+        headers.remove("OCN-Signature")
+        endpoint.headers.forEach { (name, value) ->
+            headers.keys.filter { it.equals(name, ignoreCase = true) }.forEach(headers::remove)
+            headers[name] = value
+        }
+        val body =
+                request.body?.let { it as? String ?: httpClientComponent.mapper.writeValueAsString(it) }
+        if (body != null) {
+            headers["content-type"] = "application/json"
+        }
+        return httpClientComponent.makeOcpiRequest(
+                method = request.method,
+                url = url,
+                headers = headers,
+                queryParams = request.queryParams,
+                body = body
+        )
     }
 
     private fun backoffMillis(attempts: Int): Long {

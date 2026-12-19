@@ -3,24 +3,14 @@ package snc.openchargingnetwork.node.config
 import org.springframework.boot.context.properties.ConfigurationProperties
 
 /**
- * Integration copies: the extra copy of a request that the node sends to fixed parties (see
- * IntegrationsRoutingService) through a database outbox (see IntegrationCopyOutboxService).
+ * Integration copies: the extra copy of a request that the node sends to the targets the
+ * plugins name (see IntegrationsRoutingService) through a database outbox (see
+ * IntegrationCopyOutboxService).
  */
 @ConfigurationProperties("ocn.integrations")
 class IntegrationsProperties {
 
-    var targets = Targets()
-
     var outbox = Outbox()
-
-    /** Receiving parties per module, each written as COUNTRY/PARTY. An empty list sends no copy. */
-    class Targets {
-        var cdrs: List<String> = listOf("DE/OLI")
-        var tokens: List<String> = listOf("DE/OLI")
-        var sessions: List<String> = listOf("DE/OLI")
-        var locations: List<String> = listOf("DE/BAN")
-        var tariffs: List<String> = listOf("DE/BAN")
-    }
 
     class Outbox {
         // Turns off the scheduled sending and cleanup. Copies are still stored, and the attempt
