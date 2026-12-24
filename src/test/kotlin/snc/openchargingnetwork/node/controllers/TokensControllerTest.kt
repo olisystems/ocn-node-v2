@@ -25,7 +25,7 @@ class TokensControllerTest {
         val requestHandler = Mockito.mock(OcpiRequestHandler::class.java) as OcpiRequestHandler<Unit>
         val nodeObjectRoutingService = Mockito.mock(NodeObjectRoutingService::class.java)
         whenever(requestHandlerBuilder.build<Unit>(any<OcpiRequestVariables>())).thenReturn(requestHandler)
-        whenever(requestHandler.forwardIntegrationsAsync(any())).thenReturn(requestHandler)
+        whenever(requestHandler.forwardIntegrationsAsync(any(), any())).thenReturn(requestHandler)
         val controller = TokensController(requestHandlerBuilder, nodeObjectRoutingService)
         whenever(nodeObjectRoutingService.route<Unit>(any(), anyOrNull()))
             .thenReturn(ResponseEntity.ok(OcpiResponse(statusCode = OcpiStatus.SUCCESS.code)))

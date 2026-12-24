@@ -21,7 +21,6 @@ import org.springframework.context.ApplicationEventPublisher
 import org.springframework.http.HttpMethod
 import org.springframework.http.ResponseEntity
 import snc.openchargingnetwork.node.config.HaasProperties
-import snc.openchargingnetwork.node.config.IntegrationsProperties
 import snc.openchargingnetwork.node.config.NodeProperties
 import snc.openchargingnetwork.node.models.OcnHeaders
 import snc.openchargingnetwork.node.models.OcpiHttpResponse
@@ -31,7 +30,11 @@ import snc.openchargingnetwork.node.models.ocpi.InterfaceRole
 import snc.openchargingnetwork.node.models.ocpi.ModuleID
 import snc.openchargingnetwork.node.models.ocpi.OcpiRequestVariables
 import snc.openchargingnetwork.node.models.ocpi.OcpiResponse
+import snc.openchargingnetwork.node.plugins.core.IntegrationCopyRequest
+import snc.openchargingnetwork.node.plugins.core.IntegrationTarget
+import snc.openchargingnetwork.node.plugins.core.IntegrationTargetProvider
 import snc.openchargingnetwork.node.services.AsyncTaskService
+import snc.openchargingnetwork.node.services.IntegrationCopy
 import snc.openchargingnetwork.node.services.HubClientInfoService
 import snc.openchargingnetwork.node.services.IntegrationCopyOutboxService
 import snc.openchargingnetwork.node.services.IntegrationsRoutingService
@@ -72,8 +75,19 @@ class OcpiRequestHandlerIntegrationCopyTest {
         Mockito.reset(routingService, httpClient, responseHandlerBuilder, protocolTransformService, outbox)
     }
 
+    /** Sends every request to [targets], like a plugin rule for all modules. */
+    private class FixedTargets(private val targets: List<IntegrationTarget>) : IntegrationTargetProvider {
+        val asked = mutableListOf<IntegrationCopyRequest>()
+        override fun targets(request: IntegrationCopyRequest): List<IntegrationTarget> {
+            asked += request
+            return targets
+        }
+    }
+
+    private fun parties(vararg ids: String) = ids.map { IntegrationTarget.Party(BasicRole(it, "DE")) }
+
     @Suppress("UNCHECKED_CAST")
-    private fun handler(integrations: IntegrationsProperties = IntegrationsProperties()): OcpiRequestHandler<Unit> {
+    private fun handler(provider: IntegrationTargetProvider = FixedTargets(parties("OLI"))): OcpiRequestHandler<Unit> {
         whenever(routingService.getReceiverType(any())).thenReturn(Receiver.LOCAL)
         whenever(routingService.prepareLocalPlatformRequest(any(), any())).thenReturn(Pair("http://msp.test/sessions", request.headers))
         whenever(protocolTransformService.adaptOutboundRequest(any())).thenReturn(request)
@@ -89,7 +103,7 @@ class OcpiRequestHandlerIntegrationCopyTest {
             Mockito.mock(WalletService::class.java),
             Mockito.mock(AsyncTaskService::class.java),
             responseHandlerBuilder,
-            IntegrationsRoutingService(registryService, integrations),
+            IntegrationsRoutingService(listOf(provider)),
             outbox,
             protocolTransformService,
             NodeProperties().apply { signatures = false },
@@ -116,14 +130,15 @@ class OcpiRequestHandlerIntegrationCopyTest {
 
         handler.forwardDefault()
 
-        val copy = argumentCaptor<OcpiRequestVariables>()
+        val copy = argumentCaptor<IntegrationCopy>()
         val order = inOrder(httpClient, outbox)
         order.verify(httpClient).makeOcpiRequest<Unit>(any<String>(), any<OcnHeaders>(), any<OcpiRequestVariables>())
         order.verify(outbox).enqueue(copy.capture(), eq("NOT_PRESENTED"))
         order.verify(outbox).dispatch(listOf(7L))
         verify(outbox, never()).dispatchDue()
-        assertThat(copy.firstValue.headers.receiver).isEqualTo(BasicRole("OLI", "DE"))
-        assertThat(copy.firstValue.body).isEqualTo(request.body)
+        assertThat(copy.firstValue.endpointId).isNull()
+        assertThat(copy.firstValue.request.headers.receiver).isEqualTo(BasicRole("OLI", "DE"))
+        assertThat(copy.firstValue.request.body).isEqualTo(request.body)
     }
 
     @Test
@@ -174,10 +189,10 @@ class OcpiRequestHandlerIntegrationCopyTest {
 
     @Test
     fun `a party whose copy cannot be stored does not cost the other parties theirs`() {
-        val handler = handler(IntegrationsProperties().apply { targets.sessions = listOf("DE/AAA", "DE/BBB", "DE/CCC") })
+        val handler = handler(FixedTargets(parties("AAA", "BBB", "CCC")))
         mainForwardAnswers(1000)
         whenever(outbox.enqueue(any(), anyOrNull())).thenAnswer {
-            when (it.getArgument<OcpiRequestVariables>(0).headers.receiver.id) {
+            when (it.getArgument<IntegrationCopy>(0).request.headers.receiver.id) {
                 "AAA" -> 7L
                 "BBB" -> throw IllegalStateException("payload cannot be written")
                 else -> 9L
@@ -188,5 +203,49 @@ class OcpiRequestHandlerIntegrationCopyTest {
 
         assertThat(responseHandler).isNotNull()
         verify(outbox).dispatch(listOf(7L, 9L))
+    }
+
+    @Test
+    fun `the provider is asked about the module of the hook and the request`() {
+        val provider = FixedTargets(parties("OLI"))
+        val handler = handler(provider)
+        mainForwardAnswers(1000)
+
+        handler.forwardIntegrationsAsync(ModuleID.SESSIONS).forwardDefault()
+
+        assertThat(provider.asked.single())
+            .isEqualTo(
+                IntegrationCopyRequest(
+                    module = ModuleID.SESSIONS,
+                    interfaceRole = InterfaceRole.RECEIVER,
+                    method = HttpMethod.PUT,
+                    sender = BasicRole("ABC", "DE"),
+                    receiver = BasicRole("MSP", "DE")
+                )
+            )
+    }
+
+    @Test
+    fun `a copy to an endpoint keeps the original request and names the endpoint`() {
+        val handler = handler(FixedTargets(listOf(IntegrationTarget.Endpoint("forward-rule:r1"))))
+        mainForwardAnswers(1000)
+        whenever(outbox.enqueue(any(), anyOrNull())).thenReturn(7L)
+
+        handler.forwardIntegrationsAsync(ModuleID.SESSIONS).forwardDefault()
+
+        val copy = argumentCaptor<IntegrationCopy>()
+        verify(outbox).enqueue(copy.capture(), anyOrNull())
+        assertThat(copy.firstValue.endpointId).isEqualTo("forward-rule:r1")
+        assertThat(copy.firstValue.request.headers.receiver).isEqualTo(BasicRole("MSP", "DE"))
+    }
+
+    @Test
+    fun `no provider means no copy`() {
+        val handler = handler(FixedTargets(emptyList()))
+        mainForwardAnswers(1000)
+
+        handler.forwardIntegrationsAsync(ModuleID.SESSIONS).forwardDefault()
+
+        verify(outbox, never()).enqueue(any(), anyOrNull())
     }
 }

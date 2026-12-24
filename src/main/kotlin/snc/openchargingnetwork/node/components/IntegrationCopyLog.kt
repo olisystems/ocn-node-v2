@@ -6,8 +6,8 @@ import snc.openchargingnetwork.node.models.ocpi.BasicRole
 import snc.openchargingnetwork.node.models.ocpi.OcpiRequestVariables
 
 /**
- * Logs the outcome of an integration copy: the extra copy of a token, session or CDR request that
- * the node sends to a fixed integration party (see IntegrationsRoutingService). A copy is not
+ * Logs the outcome of an integration copy: the extra copy of an OCPI request that the node sends
+ * to a target a plugin names (see IntegrationsRoutingService). A copy is not
  * part of OCPI error propagation, so its result never reaches the sender and these lines are the
  * only place a failed copy shows up. Every failure contains "integration copy" and "FAILED" so
  * one log query or alert finds all of them.
@@ -18,17 +18,26 @@ internal fun Logger.logIntegrationCopy(
         target: BasicRole,
         outRequestId: String?,
         response: OcpiHttpResponse<*>
+) = logIntegrationCopy(tag, request, target.label(), outRequestId, response)
+
+/** @param target who the copy went to, as written in the log line */
+internal fun Logger.logIntegrationCopy(
+        tag: String,
+        request: OcpiRequestVariables,
+        target: String,
+        outRequestId: String?,
+        response: OcpiHttpResponse<*>
 ) {
     if (response.isOcpiSuccess()) {
         info(
                 "[{}] SUCCESS — integration copy of {} {} to {} | HTTP {} | ocpi status: {} | out_request_id: {}",
-                tag, request.method, request.objectPath(), target.label(), response.statusCode,
+                tag, request.method, request.objectPath(), target, response.statusCode,
                 response.body?.statusCode, outRequestId
         )
     } else {
         error(
                 "[{}] FAILED — integration copy of {} {} to {} was rejected | HTTP {} | ocpi status: {} | message: {} | out_request_id: {} | not reported to sender {}",
-                tag, request.method, request.objectPath(), target.label(), response.statusCode,
+                tag, request.method, request.objectPath(), target, response.statusCode,
                 response.body?.statusCode, response.body?.statusMessage?.forLogLine(), outRequestId,
                 request.headers.sender.label()
         )
@@ -41,10 +50,18 @@ internal fun Logger.logIntegrationCopyError(
         target: BasicRole,
         outRequestId: String?,
         cause: Exception
+) = logIntegrationCopyError(tag, request, target.label(), outRequestId, cause)
+
+internal fun Logger.logIntegrationCopyError(
+        tag: String,
+        request: OcpiRequestVariables,
+        target: String,
+        outRequestId: String?,
+        cause: Exception
 ) {
     error(
             "[{}] FAILED — integration copy of {} {} to {} was not delivered | error: {}: {} | out_request_id: {} | not reported to sender {}",
-            tag, request.method, request.objectPath(), target.label(), cause::class.simpleName, cause.message?.forLogLine(),
+            tag, request.method, request.objectPath(), target, cause::class.simpleName, cause.message?.forLogLine(),
             outRequestId, request.headers.sender.label()
     )
 }

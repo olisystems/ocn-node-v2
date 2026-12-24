@@ -199,7 +199,7 @@ class TariffsController(
                 body = body
             )
 
-        return nodeObjectRoutingService.route<Unit>(requestVariables)
+        return routeThenCopyToIntegrations(requestVariables)
     }
 
     @DeleteMapping("/ocpi/receiver/2.2.1/tariffs/{countryCode}/{partyID}/{tariffID}")
@@ -237,6 +237,21 @@ class TariffsController(
                 urlPath = "/$countryCode/$partyID/$tariffID"
             )
 
-        return nodeObjectRoutingService.route<Unit>(requestVariables)
+        return routeThenCopyToIntegrations(requestVariables)
+    }
+
+    /**
+     * Routes a push like before, then stores the integration copies the plugins ask for once the
+     * push was accepted. The routing validates the request itself (for the hub broadcast with
+     * its own rules), so the copies do not validate it again.
+     */
+    private fun routeThenCopyToIntegrations(requestVariables: OcpiRequestVariables): ResponseEntity<OcpiResponse<Unit>> {
+        val copies =
+            requestHandlerBuilder
+                .build<Unit>(requestVariables)
+                .forwardIntegrationsAsync(ModuleID.TARIFFS, validate = false)
+        val response = nodeObjectRoutingService.route<Unit>(requestVariables)
+        copies.enqueueIntegrationCopiesIfAccepted(response)
+        return response
     }
 }
